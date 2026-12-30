@@ -161,10 +161,10 @@ static void prompt(const char *label, char line[256])
 
 static long long number(const char *s, long long max)
 {
-    char *end;
+    if (!*s || s[strspn(s, "0123456789")]) return -1;
     errno = 0;
-    long long value = strtoll(s, &end, 10);
-    if (errno || end == s || *end || value < 0 || value > max) return -1;
+    long long value = strtoll(s, NULL, 10);
+    if (errno || value > max) return -1;
     return value;
 }
 
@@ -368,12 +368,8 @@ static long long readDecimal(const char *label, int digits, long long max)
         if (dot) {
             *dot++ = '\0';
             int length = (int)strlen(dot);
-            if (length > digits || !length || strspn(dot, "0123456789") != (size_t)length)
-                fraction = -1;
-            else {
-                fraction = number(dot, scale - 1);
-                while (length++ < digits) fraction *= 10;
-            }
+            fraction = length > digits ? -1 : number(dot, scale - 1);
+            while (length++ < digits) fraction *= 10;
         }
         long long whole = number(line, max / scale);
         if (whole >= 0 && fraction >= 0 && whole * scale + fraction <= max)
