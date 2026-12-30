@@ -59,6 +59,9 @@ try {
     Assert-Contains $result 'Forecast 2025-01'
     Assert-Contains $result 'Estimated total: 620.00'
     $receipt = Get-Content -Raw receipt-2024-02-2.txt
+    Assert-Contains $receipt 'Your share of room usage: 16 of 30 weighted days'
+    Assert-Contains $receipt 'Your share of common usage, fixed charge and water: 16 of 60 weighted days'
+    Assert-Contains $receipt 'Your electricity including common usage: 34.667 kWh'
     Assert-Contains $receipt 'Payment #1  2024-03-01  35.20'
     Assert-Contains $receipt 'Payment #2  2024-03-02  200.00'
     Assert-Contains $receipt 'PAID IN FULL'
