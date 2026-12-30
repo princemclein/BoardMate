@@ -24,14 +24,15 @@ static Room *rooms;
 static Tenant *tenants;
 static int roomCount, tenantCount, lastId;
 
-
 // Money, kWh and cubic metres use hundredths. Rates use ten-thousandths.
 #define MAX_USAGE 100000000LL
 #define MAX_RATE 100000000LL
 #define MAX_MONEY 1000000000000LL
 
 typedef struct {
-    int id, days, guests;
+    int id, room, days, guests;
+    long long groupDays;
+    long double kwh;
     long long meter; // Room kWh repeated for roommates, -1 for shared rooms.
     long long energy, fixed, water, paid;
 } Share;
@@ -40,6 +41,7 @@ typedef struct {
     int period, count;
     long long kwh, common, threshold, firstRate, nextRate, fixed, credit;
     long long volume, water;
+    long long weightedDays, unmetered;
     Share *shares;
 } Bill;
 
@@ -343,7 +345,6 @@ static void addRooms(void)
     puts("Rooms saved.");
 }
 
-
 static int readPeriod(void)
 {
     char line[256], extra;
@@ -425,13 +426,15 @@ static void printBill(const Bill *b)
     printf("Energy %.2f + fixed %.2f - brownout credit %.2f + water %.2f = %.2f\n",
            grossEnergy(b) / 100.0, b->fixed / 100.0, b->credit / 100.0,
            b->water / 100.0, (grossEnergy(b) + b->fixed - b->credit + b->water) / 100.0);
-    puts("ID  Tenant  Room  Days  Guest-nights  Electricity  Water  Total");
+    printf("Weighted days %lld  Common %.2f kWh  Unmetered %.2f kWh\n",
+           b->weightedDays, b->common / 100.0, b->unmetered / 100.0);
+    puts("ID  Tenant  Room  Days  Guest-nights  Electricity  Water  Total  kWh");
     for (int i = 0; i < b->count; i++) {
         Share *s = &b->shares[i];
         Tenant *t = findTenant(s->id);
-        printf("#%d  %s  %d  %d  %d  %.2f  %.2f  %.2f\n", t->id, t->name, t->room,
+        printf("#%d  %s  %d  %d  %d  %.2f  %.2f  %.2f  %.2f\n", t->id, t->name, t->room,
                s->days, s->guests, (s->energy + s->fixed) / 100.0,
-               s->water / 100.0, total(s) / 100.0);
+               s->water / 100.0, total(s) / 100.0, (double)s->kwh / 100.0);
     }
 }
 
@@ -471,6 +474,41 @@ static void addPayment(Payment p)
     payments = grow(payments, paymentCount, sizeof *payments);
     payments[paymentCount++] = p;
     s->paid += p.amount;
+}
+
+// Rebuild the same denominators for the preview and any later receipt.
+static void usageBreakdown(Bill *b)
+{
+    b->weightedDays = 0;
+    b->unmetered = b->kwh - b->common;
+    long long sharedDays = 0;
+    for (int i = 0; i < b->count; i++) {
+        Share *s = &b->shares[i];
+        b->weightedDays += s->days + s->guests;
+        if (s->meter < 0) {
+            sharedDays += s->days + s->guests;
+            continue;
+        }
+        s->groupDays = 0;
+        bool first = true;
+        for (int j = 0; j < b->count; j++) {
+            Share *other = &b->shares[j];
+            if (other->room != s->room) continue;
+            if (other->meter != s->meter) fail("Conflicting room readings.");
+            if (j < i) first = false;
+            s->groupDays += other->days + other->guests;
+        }
+        if (first) b->unmetered -= s->meter;
+    }
+    if (b->unmetered < 0 || (b->unmetered && !sharedDays))
+        fail("Electricity readings do not balance.");
+    for (int i = 0; i < b->count; i++) {
+        Share *s = &b->shares[i];
+        if (s->meter < 0) s->groupDays = sharedDays;
+        long long groupKwh = s->meter < 0 ? b->unmetered : s->meter;
+        long double weight = s->days + s->guests;
+        s->kwh = b->common * weight / b->weightedDays + groupKwh * weight / s->groupDays;
+    }
 }
 
 static void loadLedger(void)
@@ -524,11 +562,13 @@ static void loadLedger(void)
             if (p || !t || !s->days || findShare(&b, s->id) ||
                 tenantDaysInMonth(*t, b.period) != s->days)
                 fail("Invalid tenant charge in ledger.txt.");
+            s->room = t->room;
             energy -= s->energy;
             fixed -= s->fixed;
             water -= s->water;
         }
         if (energy || fixed || water) fail("Ledger totals do not balance.");
+        usageBreakdown(&b);
         postBill(b);
     }
 }
@@ -545,22 +585,20 @@ static long long portion(long long amount, long double used, long long units,
 
 static void allocateBill(Bill *b)
 {
-    long long all = 0, shared = 0, remaining = b->kwh;
-    bool metered = false;
+    long long remaining = b->kwh;
+    bool shared = false, metered = false;
     for (int i = 0; i < b->count; i++) {
         Share *s = &b->shares[i];
-        int room = findTenant(s->id)->room;
-        all += s->days + s->guests;
-        if (!findRoom(room)->metered) {
-            shared += s->days + s->guests;
+        if (!findRoom(s->room)->metered) {
+            shared = true;
             continue;
         }
         metered = true;
         int j = 0;
-        while (j < i && findTenant(b->shares[j].id)->room != room) j++;
+        while (j < i && b->shares[j].room != s->room) j++;
         if (j < i) s->meter = b->shares[j].meter;
         else {
-            printf("Room %d (%.2f kWh remaining)\n", room, remaining / 100.0);
+            printf("Room %d (%.2f kWh remaining)\n", s->room, remaining / 100.0);
             s->meter = readDecimal("Submeter kWh used: ", 2, remaining);
             remaining -= s->meter;
         }
@@ -568,32 +606,18 @@ static void allocateBill(Bill *b)
     b->common = shared ? 0 : remaining;
     if (shared && remaining && metered)
         b->common = readDecimal("Common kWh (rest goes to unmetered rooms): ", 2, remaining);
-    printf("Common %.2f kWh, unmetered %.2f kWh\n",
-           b->common / 100.0, (remaining - b->common) / 100.0);
+    usageBreakdown(b);
 
     long long days = 0, energy = 0, fixed = 0, water = 0;
     long double used = 0;
     for (int i = 0; i < b->count; i++) {
         Share *s = &b->shares[i];
-        int weight = s->days + s->guests;
-        days += weight;
-        used += (long double)b->common * weight / all;
-        if (s->meter < 0)
-            used += (long double)(remaining - b->common) * weight / shared;
-        else {
-            int room = findTenant(s->id)->room;
-            long long roomDays = 0;
-            for (int j = 0; j < b->count; j++) {
-                Share *other = &b->shares[j];
-                if (findTenant(other->id)->room == room)
-                    roomDays += other->days + other->guests;
-            }
-            used += (long double)s->meter * weight / roomDays;
-        }
+        days += s->days + s->guests;
+        used += s->kwh;
         if (i == b->count - 1) used = b->kwh;
         s->energy = portion(grossEnergy(b) - b->credit, used, b->kwh, &energy);
-        s->fixed = portion(b->fixed, days, all, &fixed);
-        s->water = portion(b->water, days, all, &water);
+        s->fixed = portion(b->fixed, days, b->weightedDays, &fixed);
+        s->water = portion(b->water, days, b->weightedDays, &water);
     }
 }
 
@@ -613,7 +637,9 @@ static void monthlyBill(void)
         printf("#%d %s, room %d, %d day(s)\n", t.id, t.name, t.room, days);
         int guests = readInt("Guest-nights hosted: ", 0, 1000000);
         b.shares = grow(b.shares, b.count, sizeof *b.shares);
-        b.shares[b.count++] = (Share){.id = t.id, .days = days, .guests = guests, .meter = -1};
+        b.shares[b.count++] = (Share){
+            .id = t.id, .room = t.room, .days = days, .guests = guests, .meter = -1
+        };
     }
     if (!b.count) {
         puts("No occupants for this month.");
@@ -643,7 +669,6 @@ static void monthlyBill(void)
     puts("Bill posted.");
 }
 
-
 static void printPayments(FILE *out, int period, int id)
 {
     for (int i = 0; i < paymentCount; i++) {
@@ -668,7 +693,12 @@ static void receipt(const Bill *b, const Share *s)
     fprintf(file, "House electricity: %.2f kWh, including %.2f common kWh\n",
             b->kwh / 100.0, b->common / 100.0);
     if (s->meter >= 0) fprintf(file, "Room submeter: %.2f kWh\n", s->meter / 100.0);
-    else fputs("Room on shared electricity\n", file);
+    else fprintf(file, "Unmetered rooms: %.2f kWh\n", b->unmetered / 100.0);
+    fprintf(file, "Your share of %s usage: %d of %lld weighted days\n",
+            s->meter < 0 ? "unmetered" : "room", s->days + s->guests, s->groupDays);
+    fprintf(file, "Your share of common usage, fixed charge and water: %d of %lld weighted days\n",
+            s->days + s->guests, b->weightedDays);
+    fprintf(file, "Your electricity including common usage: %.3f kWh\n", (double)s->kwh / 100.0);
     fprintf(file, "Rate: %.4f per kWh", b->firstRate / 10000.0);
     if (b->threshold && b->threshold < b->kwh)
         fprintf(file, " for first %.2f kWh, then %.4f per kWh",
