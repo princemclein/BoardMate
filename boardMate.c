@@ -4,7 +4,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -745,6 +744,38 @@ static void paymentOrReceipt(bool pay)
     receipt(b, s);
 }
 
+static void forecast(void)
+{
+    if (!billCount) {
+        puts("Post a monthly bill first.");
+        return;
+    }
+    // ponytail: use up to three recent bills. Revisit seasonality with longer histories.
+    int before = INT_MAX, next = 0, count = 0;
+    long long kwh = 0, volume = 0, power = 0, water = 0;
+    printf("Based on:");
+    while (count < 3 && count < billCount) {
+        Bill *b = NULL;
+        for (int i = 0; i < billCount; i++)
+            if (bills[i].period < before && (!b || bills[i].period > b->period))
+                b = &bills[i];
+        before = b->period;
+        if (!count) next = before % 100 == 12 ? (before / 100 + 1) * 100 + 1 : before + 1;
+        printf(" %04d-%02d", before / 100, before % 100);
+        kwh += b->kwh;
+        volume += b->volume;
+        power += grossEnergy(b) + b->fixed - b->credit;
+        water += b->water;
+        count++;
+    }
+    power = (power + count / 2) / count;
+    water = (water + count / 2) / count;
+    printf("\nForecast %04d-%02d (monthly average)\n", next / 100, next % 100);
+    printf("Electricity: %.2f kWh, %.2f\nWater: %.2f m3, %.2f\nEstimated total: %.2f\n",
+           kwh / (100.0 * count), power / 100.0, volume / (100.0 * count),
+           water / 100.0, (power + water) / 100.0);
+}
+
 static void manageStay(bool edit)
 {
     Tenant t = {.active = true};
@@ -821,8 +852,8 @@ int main(void)
     printf("Loaded %d room(s), %d tenant(s).\n", roomCount, tenantCount);
     for (;;) {
         puts("\nBoardMate   1 Occupancy   2 Add rooms   3 Add tenant   4 Set move-out");
-        puts("            5 Create or view bill   6 Account   7 Payment   8 Receipt");
-        int choice = readInt("0 Exit > ", 0, 8);
+        puts("            5 Create or view bill   6 Account   7 Payment   8 Receipt   9 Forecast");
+        int choice = readInt("0 Exit > ", 0, 9);
         if (!choice) break;
         switch (choice) {
         case 1: listRecords(); break;
@@ -833,6 +864,7 @@ int main(void)
         case 6: account(); break;
         case 7: paymentOrReceipt(true); break;
         case 8: paymentOrReceipt(false); break;
+        case 9: forecast(); break;
         }
     }
     for (int i = 0; i < billCount; i++) free(bills[i].shares);
