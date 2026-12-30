@@ -1,0 +1,7 @@
+# Local builds and private boarding house records
+/*.exe
+/rooms.txt
+/tenants.txt
+/ledger.txt
+/receipt-*.txt
+/*.txt.tmp
