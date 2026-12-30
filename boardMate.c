@@ -34,7 +34,7 @@ static int roomCount, tenantCount, lastId;
 typedef struct {
     int id, days, guests;
     long long meter; // Room kWh repeated for roommates, -1 for shared rooms.
-    long long energy, fixed, water;
+    long long energy, fixed, water, paid;
 } Share;
 
 typedef struct {
@@ -46,6 +46,14 @@ typedef struct {
 
 static Bill *bills;
 static int billCount;
+
+typedef struct {
+    int period, id, date;
+    long long amount;
+} Payment;
+
+static Payment *payments;
+static int paymentCount;
 
 static void fail(const char *message)
 {
@@ -446,6 +454,10 @@ static void saveLedger(void)
                     s->guests, s->meter + 1, s->energy, s->fixed, s->water);
         }
     }
+    for (int i = 0; i < paymentCount; i++) {
+        Payment p = payments[i];
+        fprintf(file, "P|%d|%d|%d|%lld\n", p.period, p.id, p.date, p.amount);
+    }
     finishSave(file, "ledger.txt.tmp", "ledger.txt");
 }
 
@@ -455,6 +467,17 @@ static void postBill(Bill b)
     bills[billCount++] = b;
 }
 
+static void addPayment(Payment p)
+{
+    Bill *b = findBill(p.period);
+    Share *s = b ? findShare(b, p.id) : NULL;
+    if (!s || !validDate(p.date) || !p.amount || p.amount > total(s) - s->paid)
+        fail("Invalid payment in ledger.txt.");
+    payments = grow(payments, paymentCount, sizeof *payments);
+    payments[paymentCount++] = p;
+    s->paid += p.amount;
+}
+
 static void loadLedger(void)
 {
     char line[512];
@@ -462,6 +485,16 @@ static void loadLedger(void)
     while (file && readRecord(file, line)) {
         char *p = line;
         char *type = field(&p);
+        if (!strcmp(type, "P")) {
+            Payment payment;
+            payment.period = numericField(&p, 999912);
+            payment.id = numericField(&p, INT_MAX);
+            payment.date = numericField(&p, 99991231);
+            payment.amount = numericField(&p, 3 * MAX_MONEY);
+            if (p) fail("Unexpected payment field.");
+            addPayment(payment);
+            continue;
+        }
         if (strcmp(type, "B")) fail("Unknown ledger record.");
         Bill b = {0};
         b.period = numericField(&p, 999912);
@@ -615,6 +648,103 @@ static void monthlyBill(void)
     puts("Bill posted.");
 }
 
+
+static void printPayments(FILE *out, int period, int id)
+{
+    for (int i = 0; i < paymentCount; i++) {
+        Payment p = payments[i];
+        if (p.period == period && p.id == id)
+            fprintf(out, "  Payment #%d  %04d-%02d-%02d  %.2f\n", i + 1,
+                    p.date / 10000, p.date / 100 % 100, p.date % 100, p.amount / 100.0);
+    }
+}
+
+static void receipt(const Bill *b, const Share *s)
+{
+    Tenant *t = findTenant(s->id);
+    char path[64], temp[72];
+    snprintf(path, sizeof path, "receipt-%04d-%02d-%d.txt", b->period / 100,
+             b->period % 100, t->id);
+    snprintf(temp, sizeof temp, "%s.tmp", path);
+    FILE *file = startSave(temp);
+    fprintf(file, "BoardMate | Utility receipt | %04d-%02d\n", b->period / 100, b->period % 100);
+    fprintf(file, "Tenant #%d  %s  | Room %d\n", t->id, t->name, t->room);
+    fprintf(file, "Occupancy: %d days + %d guest-nights\n\n", s->days, s->guests);
+    fprintf(file, "House electricity: %.2f kWh, including %.2f common kWh\n",
+            b->kwh / 100.0, b->common / 100.0);
+    if (s->meter >= 0) fprintf(file, "Room submeter: %.2f kWh\n", s->meter / 100.0);
+    else fputs("Room on shared electricity\n", file);
+    fprintf(file, "Rate: %.4f per kWh", b->firstRate / 10000.0);
+    if (b->threshold && b->threshold < b->kwh)
+        fprintf(file, " for first %.2f kWh, then %.4f per kWh",
+                b->threshold / 100.0, b->nextRate / 10000.0);
+    fprintf(file, "\nHouse energy: %.2f less brownout credit %.2f\n",
+            grossEnergy(b) / 100.0, b->credit / 100.0);
+    fprintf(file, "House fixed charge: %.2f\nHouse water: %.2f m3, %.2f\n\n",
+            b->fixed / 100.0, b->volume / 100.0, b->water / 100.0);
+    fprintf(file, "Your energy after credit   %12.2f\nYour fixed charge          %12.2f\n"
+                  "Your water                 %12.2f\nTotal                      %12.2f\n",
+            s->energy / 100.0, s->fixed / 100.0, s->water / 100.0, total(s) / 100.0);
+    printPayments(file, b->period, t->id);
+    fprintf(file, "Paid                       %12.2f\nBalance                    %12.2f\n%s\n",
+            s->paid / 100.0, (total(s) - s->paid) / 100.0,
+            total(s) == s->paid ? "PAID IN FULL" : "PAYMENT DUE");
+    finishSave(file, temp, path);
+    printf("Receipt saved to %s\n", path);
+}
+
+static void account(void)
+{
+    Tenant *t = findTenant(readInt("Tenant ID: ", 1, INT_MAX));
+    if (!t) {
+        puts("Unknown tenant.");
+        return;
+    }
+    printf("Account #%d  %s  Room %d\n", t->id, t->name, t->room);
+    long long balance = 0;
+    for (int i = 0; i < billCount; i++) {
+        Bill *b = &bills[i];
+        Share *s = findShare(b, t->id);
+        if (!s) continue;
+        printf("%04d-%02d  Billed %.2f  Paid %.2f  Due %.2f\n",
+               b->period / 100, b->period % 100, total(s) / 100.0, s->paid / 100.0,
+               (total(s) - s->paid) / 100.0);
+        printPayments(stdout, b->period, t->id);
+        balance += total(s) - s->paid;
+    }
+    printf("Outstanding balance: %.2f\n", balance / 100.0);
+}
+
+static void paymentOrReceipt(bool pay)
+{
+    Bill *b = findBill(readPeriod());
+    if (!b) {
+        puts("No bill posted for that month.");
+        return;
+    }
+    int id = readInt("Tenant ID: ", 1, INT_MAX);
+    Share *s = findShare(b, id);
+    if (!s) {
+        puts("Tenant not billed this month.");
+        return;
+    }
+    long long due = total(s) - s->paid;
+    printf("%s  Balance: %.2f\n", findTenant(id)->name, due / 100.0);
+    if (pay && due) {
+        Payment p = {.period = b->period, .id = id};
+        p.date = readDate("Payment date (YYYY-MM-DD): ", false);
+        p.amount = readDecimal("Payment amount (0 cancels): ", 2, due);
+        if (!p.amount) return;
+        printf("Apply %.2f to #%d for %04d-%02d?\n", p.amount / 100.0, id,
+               p.period / 100, p.period % 100);
+        if (!readInt("Confirm (1 yes, 0 cancel): ", 0, 1)) return;
+        addPayment(p);
+        saveLedger();
+        printf("Payment #%d saved. Balance: %.2f\n", paymentCount, (total(s) - s->paid) / 100.0);
+    }
+    receipt(b, s);
+}
+
 static void manageStay(bool edit)
 {
     Tenant t = {.active = true};
@@ -691,8 +821,8 @@ int main(void)
     printf("Loaded %d room(s), %d tenant(s).\n", roomCount, tenantCount);
     for (;;) {
         puts("\nBoardMate   1 Occupancy   2 Add rooms   3 Add tenant   4 Set move-out");
-        puts("            5 Create or view bill");
-        int choice = readInt("0 Exit > ", 0, 5);
+        puts("            5 Create or view bill   6 Account   7 Payment   8 Receipt");
+        int choice = readInt("0 Exit > ", 0, 8);
         if (!choice) break;
         switch (choice) {
         case 1: listRecords(); break;
@@ -700,9 +830,13 @@ int main(void)
         case 3: manageStay(false); break;
         case 4: manageStay(true); break;
         case 5: monthlyBill(); break;
+        case 6: account(); break;
+        case 7: paymentOrReceipt(true); break;
+        case 8: paymentOrReceipt(false); break;
         }
     }
     for (int i = 0; i < billCount; i++) free(bills[i].shares);
+    free(payments);
     free(bills);
     free(tenants);
     free(rooms);
